@@ -69,6 +69,10 @@ static int cur_screen;
 static double press_history[HISTORY];
 static int press_count;
 
+/* min/max since boot */
+static double temp_min, temp_max, press_min, press_max;
+static bool minmax_init;
+
 /* Show screen idx, hide the others, update the title bar */
 static void show_screen(int idx)
 {
@@ -87,24 +91,36 @@ static void nav_tick(lv_timer_t *t)
 {
 	LV_UNUSED(t);
 
-	/* TODO 1: navigation.
-	 * SW2 -> show_screen((cur_screen + 1) % NUM_SCREENS)
-	 * SW1 -> show_screen((cur_screen + NUM_SCREENS - 1) % NUM_SCREENS)
-	 */
+	/* TODO 1: navigation. */
+	if (hal_button_pressed(HACKPAD_BTN_SW2))
+		show_screen((cur_screen + 1) % NUM_SCREENS);
+	if (hal_button_pressed(HACKPAD_BTN_SW1))
+		show_screen((cur_screen + NUM_SCREENS - 1) % NUM_SCREENS);
 }
 
 static void update_trend(void)
 {
-	/* TODO 4: pressure trend.
-	 * Need at least 30 samples first; until then show
-	 * "trend: measuring..." and light the blue LED.
-	 * Then compare the newest sample with the one ~30 s ago (see the
-	 * ring buffer indexing in the header comment):
-	 *   delta > +0.05 hPa  -> "trend: rising"  + green LED
-	 *   delta < -0.05 hPa  -> "trend: falling" + red LED
-	 *   otherwise          -> "trend: steady"  + blue LED
-	 * Update trend_lbl and hal_leds() accordingly.
-	 */
+	/* TODO 4: pressure trend. */
+	if (press_count < 30) {
+		lv_label_set_text(trend_lbl, "trend: measuring...");
+		hal_leds(1u << HACKPAD_LED_BLUE);
+		return;
+	}
+
+	double now  = press_history[(press_count - 1)  % HISTORY];
+	double past = press_history[(press_count - 30) % HISTORY];
+	double delta = now - past;
+
+	if (delta > 0.05) {
+		lv_label_set_text(trend_lbl, "trend: rising " LV_SYMBOL_UP);
+		hal_leds(1u << HACKPAD_LED_GREEN);
+	} else if (delta < -0.05) {
+		lv_label_set_text(trend_lbl, "trend: falling " LV_SYMBOL_DOWN);
+		hal_leds(1u << HACKPAD_LED_RED);
+	} else {
+		lv_label_set_text(trend_lbl, "trend: steady " LV_SYMBOL_MINUS);
+		hal_leds(1u << HACKPAD_LED_BLUE);
+	}
 }
 
 /* Every second: read the sensor and refresh everything */
@@ -129,20 +145,33 @@ static void sample_tick(lv_timer_t *t)
 			      (int)press, (int)(press * 10) % 10);
 	update_trend();
 
-	/* TODO 2: charts.
-	 * Append the new sample to both charts in tenths:
-	 *   lv_chart_set_next_value(temp_chart, temp_ser, (int)(temp * 10));
-	 * and the same for press_chart/press_ser.
-	 */
+	/* TODO 2: charts. */
+	lv_chart_set_next_value(temp_chart, temp_ser, (int)(temp * 10));
+	lv_chart_set_next_value(press_chart, press_ser, (int)(press * 10));
 
-	/* TODO 3: axis range.
-	 * A fixed range would clip the line sooner or later. Re-center
-	 * the Y axis around the current value, +/- 3 units (30 tenths):
-	 *   lv_chart_set_axis_range(temp_chart, LV_CHART_AXIS_PRIMARY_Y,
-	 *                           (int)(temp * 10) - 30,
-	 *                           (int)(temp * 10) + 30);
-	 * Also update temp_minmax / press_minmax with the latest value.
-	 */
+	/* TODO 3: axis range + min/max. */
+	lv_chart_set_axis_range(temp_chart, LV_CHART_AXIS_PRIMARY_Y,
+				(int)(temp * 10) - 30, (int)(temp * 10) + 30);
+	lv_chart_set_axis_range(press_chart, LV_CHART_AXIS_PRIMARY_Y,
+				(int)(press * 10) - 30, (int)(press * 10) + 30);
+
+	if (!minmax_init) {
+		temp_min = temp_max = temp;
+		press_min = press_max = press;
+		minmax_init = true;
+	} else {
+		if (temp  < temp_min)  temp_min  = temp;
+		if (temp  > temp_max)  temp_max  = temp;
+		if (press < press_min) press_min = press;
+		if (press > press_max) press_max = press;
+	}
+
+	lv_label_set_text_fmt(temp_minmax, "min %d.%d  max %d.%d",
+			      (int)temp_min, (int)(temp_min * 10) % 10,
+			      (int)temp_max, (int)(temp_max * 10) % 10);
+	lv_label_set_text_fmt(press_minmax, "min %d.%d  max %d.%d",
+			      (int)press_min, (int)(press_min * 10) % 10,
+			      (int)press_max, (int)(press_max * 10) % 10);
 }
 
 static lv_obj_t *make_screen(void)
