@@ -19,6 +19,10 @@
 #include <linux/delay.h>
 #include <linux/sysfs.h>
 #include <linux/kernel.h>
+#include <linux/mutex.h>
+#include <linux/timer.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
 #include <linux/unaligned.h>
 
 /* ------------------------------------------------------------------ */
@@ -67,10 +71,10 @@ struct bmp280_data {
 	struct i2c_client    *client;
 	struct bmp280_calib   calib;
 	s32                   t_fine;
-	/* TODO 15 (Exercise 8 bonus)
-	 * struct timer_list poll_timer;
-	 * struct work_struct poll_work;
-	 */
+	struct mutex          lock;   /* serialises trigger+read on the bus */
+	/* TODO 15 (Exercise 8 bonus) */
+	struct timer_list     poll_timer;  /* fires every second, atomic ctx  */
+	struct work_struct    poll_work;   /* does the actual I2C, process ctx */
 };
 
 /* ================================================================== */
@@ -91,8 +95,8 @@ static int bmp280_trigger_measurement(struct i2c_client *client)
 	 *   mode   [1:0] = 01   -> forced mode (one shot, then back to sleep)
 	 * 001 001 01 = 0x27
 	 */
-	/* return i2c_smbus_write_byte_data(client, ........, ........); */
-	return -EINVAL; /* replace me */
+	return i2c_smbus_write_byte_data(client, BMP280_REG_CTRL_MEAS,
+					 BMP280_CTRL_MEAS_FORCED);
 }
 
 /* TODO 6  Exercise 5
@@ -102,15 +106,14 @@ static int bmp280_trigger_measurement(struct i2c_client *client)
  */
 static int bmp280_read_raw(struct i2c_client *client, s32 *adc_t, s32 *adc_p)
 {
-	u8 buf[6];
 	int ret;
-
-	/* ret = i2c_smbus_read_i2c_block_data(client, ......, 6, buf); */
-	/* if (ret < 0) return ret; */
-	/* *adc_p = ((s32)buf[0] << 12) | ((s32)buf[1] << 4) | (buf[2] >> 4); */
-	/* *adc_t = ((s32)buf[3] << 12) | ((s32)buf[4] << 4) | (buf[5] >> 4); */
-	(void)buf; (void)ret;
-	return -EINVAL; /* replace me */
+	u8 buf[6];
+	ret = i2c_smbus_read_i2c_block_data(client, BMP280_REG_PRESS_MSB, 6, buf);
+	if (ret < 0)
+		return ret;
+	*adc_p = ((s32)buf[0] << 12) | ((s32)buf[1] << 4) | (buf[2] >> 4);
+	*adc_t = ((s32)buf[3] << 12) | ((s32)buf[4] << 4) | (buf[5] >> 4);
+	return ret;
 }
 
 /* TODO 8  Exercise 6
@@ -124,54 +127,67 @@ static int bmp280_read_calib(struct i2c_client *client,
 	u8 buf[BMP280_CALIB_LEN];
 	int ret;
 
-	/* ret = i2c_smbus_read_i2c_block_data(client, BMP280_REG_CALIB00,
-	 *                                     BMP280_CALIB_LEN, buf);
-	 * if (ret < 0) return ret;
-	 * calib->dig_T1 = get_unaligned_le16(buf + 0);
-	 * calib->dig_T2 = (s16)get_unaligned_le16(buf + 2);
-	 * ...
-	 * calib->dig_P9 = (s16)get_unaligned_le16(buf + 22);
-	 */
-	(void)buf; (void)ret;
-	return -EINVAL; /* replace me */
+	ret = i2c_smbus_read_i2c_block_data(client, BMP280_REG_CALIB00,
+	                                    BMP280_CALIB_LEN, buf);
+	if (ret < 0) 
+		return ret;
+	calib->dig_T1 = get_unaligned_le16(buf + 0);
+	calib->dig_T2 = (s16)get_unaligned_le16(buf + 2);
+	calib->dig_T3 = (s16)get_unaligned_le16(buf + 4);
+	calib->dig_P1 = (u16)get_unaligned_le16(buf + 6);
+	calib->dig_P2 = (s16)get_unaligned_le16(buf + 8);
+	calib->dig_P3 = (s16)get_unaligned_le16(buf + 10);
+	calib->dig_P4 = (s16)get_unaligned_le16(buf + 12);
+	calib->dig_P5 = (s16)get_unaligned_le16(buf + 14);
+	calib->dig_P6 = (s16)get_unaligned_le16(buf + 16);
+	calib->dig_P7 = (s16)get_unaligned_le16(buf + 18);
+	calib->dig_P8 = (s16)get_unaligned_le16(buf + 20);
+	calib->dig_P9 = (s16)get_unaligned_le16(buf + 22);
+	
+	return ret;
 }
 
 /* TODO 9  Exercise 6
  * Temperature compensation (datasheet 3.11.3). All locals s32.
  * Returns temperature in 0.01 degC; writes t_fine through the pointer.
  */
-static s32 bmp280_compensate_temp(struct bmp280_calib *c, s32 adc_T,
-				  s32 *t_fine)
+static s32 bmp280_compensate_temp(struct bmp280_calib *c, s32 adc_T, s32 *t_fine)
 {
-	s32 var1, var2;
+    s32 var1, var2;
 
-	/* var1 = ((((adc_T >> 3) - ((s32)c->dig_T1 << 1))) *
-	 *          ((s32)c->dig_T2)) >> 11;
-	 * var2 = (((((adc_T >> 4) - (s32)c->dig_T1) *
-	 *           ((adc_T >> 4) - (s32)c->dig_T1)) >> 12) *
-	 *           (s32)c->dig_T3) >> 14;
-	 * *t_fine = var1 + var2;
-	 * return (*t_fine * 5 + 128) >> 8;
-	 */
-	(void)var1; (void)var2; (void)adc_T;
-	*t_fine = 0;
-	return 0; /* replace me */
+    var1 = ((((adc_T >> 3) - ((s32)c->dig_T1 << 1))) * ((s32)c->dig_T2)) >> 11;
+    var2 = (((((adc_T >> 4) - (s32)c->dig_T1) *
+              ((adc_T >> 4) - (s32)c->dig_T1)) >> 12) * (s32)c->dig_T3) >> 14;
+    *t_fine = var1 + var2;
+    return (*t_fine * 5 + 128) >> 8;   /* 0.01 degC units */
 }
-
 /* TODO 10  Exercise 6
  * Pressure compensation (datasheet 3.11.3). All locals s64.
  * Returns pressure in Q24.8 Pa (result / 256 == Pa).
  * See the lab Theory section for the complete formula.
  */
-static u32 bmp280_compensate_press(struct bmp280_calib *c, s32 adc_P,
-				   s32 t_fine)
+static u32 bmp280_compensate_press(struct bmp280_calib *c, s32 adc_P, s32 t_fine)
 {
-	s64 var1, var2, p;
+    s64 var1, var2, p;
 
-	/* Transcribe the 8-step 64-bit formula from the Theory section here.
-	 * Don't forget the divide-by-zero guard after computing var1.        */
-	(void)var1; (void)var2; (void)p; (void)adc_P; (void)t_fine; (void)c;
-	return 0; /* replace me */
+    var1 = ((s64)t_fine) - 128000;
+    var2 = var1 * var1 * (s64)c->dig_P6;
+    var2 = var2 + ((var1 * (s64)c->dig_P5) << 17);
+    var2 = var2 + (((s64)c->dig_P4) << 35);
+    var1 = ((var1 * var1 * (s64)c->dig_P3) >> 8) +
+           ((var1 * (s64)c->dig_P2) << 12);
+    var1 = (((((s64)1) << 47) + var1)) * ((s64)c->dig_P1) >> 33;
+
+    if (var1 == 0)
+        return 0;       /* avoid divide-by-zero */
+
+    p = 1048576 - adc_P;
+    p = (((p << 31) - var2) * 3125) / var1;
+    var1 = (((s64)c->dig_P9) * (p >> 13) * (p >> 13)) >> 25;
+    var2 = (((s64)c->dig_P8) * p) >> 19;
+    p = ((p + var1 + var2) >> 8) + (((s64)c->dig_P7) << 4);
+
+    return (u32)p;       /* Q24.8 Pa */
 }
 
 /* Convenience: trigger -> wait -> read -> compensate. Used by sysfs + bonus. */
@@ -180,19 +196,30 @@ static int bmp280_measure(struct bmp280_data *data, s32 *temp_cC, u32 *press_q24
 	s32 adc_t, adc_p;
 	int ret;
 
+	/*
+	 * Forced-mode is trigger-then-read: without this lock two concurrent
+	 * readers (e.g. two `cat`s) could interleave their trigger/read pairs
+	 * on the I2C bus and each pick up the other's sample. Serialise the
+	 * whole trigger+wait+read as one critical section.
+	 */
+	mutex_lock(&data->lock);
+
 	ret = bmp280_trigger_measurement(data->client);
 	if (ret < 0)
-		return ret;
+		goto out;
 
 	msleep(10); /* worst-case conversion time at osrs x1 */
 
 	ret = bmp280_read_raw(data->client, &adc_t, &adc_p);
 	if (ret < 0)
-		return ret;
+		goto out;
 
 	*temp_cC   = bmp280_compensate_temp(&data->calib, adc_t, &data->t_fine);
 	*press_q24 = bmp280_compensate_press(&data->calib, adc_p, data->t_fine);
-	return 0;
+	ret = 0;
+out:
+	mutex_unlock(&data->lock);
+	return ret;
 }
 
 /* ================================================================== */
@@ -205,21 +232,15 @@ static int bmp280_measure(struct bmp280_data *data, s32 *temp_cC, u32 *press_q24
 static ssize_t temperature_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
-	/* recover your data with dev_get_drvdata(dev) */
-	struct bmp280_data *data = NULL; /* replace me */
+	struct bmp280_data *data = dev_get_drvdata(dev);
 	s32 temp; u32 praw;
 	int ret;
 
-	/* take a measurement, call bmp280_measure() */
-	ret = 0; /* replace me */
+	ret = bmp280_measure(data, &temp, &praw);
 	if (ret < 0)
 		return ret;
 
-	(void)praw; /* remove me */
-	(void)temp; /* remove me */
-	(void)data; /* remove me */
-	/* return sysfs_emit(buf, "%d.%02d\n", temp / 100, abs(temp % 100)); */
-	return sysfs_emit(buf, "0.00\n"); /* replace me */
+	return sysfs_emit(buf, "%d.%02d\n", temp / 100, abs(temp % 100));
 }
 
 /* TODO 13  Exercise 7
@@ -228,22 +249,16 @@ static ssize_t temperature_show(struct device *dev,
 static ssize_t pressure_show(struct device *dev,
 			     struct device_attribute *attr, char *buf)
 {
-	/* recover your data with dev_get_drvdata(dev) */
-	struct bmp280_data *data = NULL; /* replace me */
+	struct bmp280_data *data = dev_get_drvdata(dev);
 	s32 temp; u32 praw, phpa;
 	int ret;
 
-	/* take a measurement, call bmp280_measure() */
-	ret = 0; /* replace me */
+	ret = bmp280_measure(data, &temp, &praw);
 	if (ret < 0)
 		return ret;
 
 	phpa = praw / 256; /* Q24.8 -> Pa */
-	/* return sysfs_emit(buf, "%u.%02u\n", phpa / 100, phpa % 100); */
-	(void)temp; /* remove me */
-	(void)phpa; /* remove me */
-	(void)data; /* remove me */
-	return sysfs_emit(buf, "0.00\n"); /* replace me */
+	return sysfs_emit(buf, "%u.%02u\n", phpa / 100, phpa % 100);
 }
 
 /* TODO 12  Exercise 7
@@ -264,9 +279,40 @@ ATTRIBUTE_GROUPS(bmp280);
 /* ================================================================== */
 
 /* TODO 18  work handler: runs in process context, may sleep / do I2C */
-/* static void bmp280_poll_work(struct work_struct *w) */
-/* TODO 17  timer callback: atomic context, must NOT do I2C            */
-/* static void bmp280_poll_timer(struct timer_list *t) */
+static void bmp280_poll_work(struct work_struct *w)
+{
+	struct bmp280_data *data = container_of(w, struct bmp280_data, poll_work);
+	s32 temp;
+	u32 praw, phpa;
+	int ret;
+
+	ret = bmp280_measure(data, &temp, &praw);
+	if (ret < 0) {
+		dev_warn(&data->client->dev, "poll measurement failed: %d\n", ret);
+		return;
+	}
+
+	phpa = praw / 256; /* Q24.8 -> Pa */
+	dev_info(&data->client->dev,
+		 "poll: temperature = %d.%02d degC, pressure = %u.%02u hPa\n",
+		 temp / 100, abs(temp % 100),
+		 phpa / 100, phpa % 100);
+}
+
+/* TODO 17  timer callback: atomic (softirq) context, must NOT do I2C  */
+static void bmp280_poll_timer(struct timer_list *t)
+{
+	struct bmp280_data *data = timer_container_of(data, t, poll_timer);
+
+	/*
+	 * We are in softirq context here: sleeping is forbidden, and every
+	 * i2c_smbus_* call may sleep waiting on the bus. So we can't read the
+	 * sensor directly. Hand the work off to a workqueue (process context)
+	 * and re-arm the timer for the next second.
+	 */
+	schedule_work(&data->poll_work);
+	mod_timer(&data->poll_timer, jiffies + HZ);
+}
 
 /* ================================================================== */
 /* probe / remove                                                     */
@@ -278,11 +324,11 @@ static int bmp280_probe(struct i2c_client *client)
 	int ret, id;
 
 	/* TODO 2  Exercise 3: announce binding */
-	/* dev_info(&client->dev, "BMP280 driver bound at address 0x%02x\n",
-	 *          client->addr); */
+	dev_info(&client->dev, "BMP280 driver bound at address 0x%02x\n",
+	          client->addr); 
 
 	/* TODO 4  Exercise 4: read & verify chip ID  - use "i2c_smbus_read_byte_data(const struct i2c_client *client, u8 command)" */
-	id = 0; /* replace me */
+	id = i2c_smbus_read_byte_data(client, BMP280_REG_ID);
 	if (id < 0) {
 		dev_err(&client->dev, "failed to read chip ID: %d\n", id);
 		return id;
@@ -293,14 +339,18 @@ static int bmp280_probe(struct i2c_client *client)
 		return -ENODEV;
 
 	/* TODO Exercise 5: Call bmp280_trigger_measurement + bmp280_read_raw, print the raw values */
-
-	/* dev_info(&client->dev, "raw adc_t=%d adc_p=%d\n", adc_t, adc_p);*/
+	bmp280_trigger_measurement(client);
+	msleep(10);
+	s32 adc_t, adc_p;
+	bmp280_read_raw(client, &adc_t, &adc_p);
+	dev_info(&client->dev, "raw adc_t=%d adc_p=%d\n", adc_t, adc_p);
 
 	/* TODO 11  Exercise 7: allocate + store private data */
 	data = devm_kzalloc(&client->dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
 	data->client = client;
+	mutex_init(&data->lock);
 	i2c_set_clientdata(client, data);
 
 	/* TODO 8 (call)  Exercise 6: cache calibration once */
@@ -309,12 +359,25 @@ static int bmp280_probe(struct i2c_client *client)
 		dev_err(&client->dev, "failed to read calibration: %d\n", ret);
 		return ret;
 	}
+	s32 temp = bmp280_compensate_temp(&data->calib, adc_t, &data->t_fine);  /* 0.01 degC */
+	u32 praw = bmp280_compensate_press(&data->calib, adc_p, data->t_fine);  /* Q24.8 Pa  */
+	u32 phpa = praw / 256;                /* Pa  */
+	dev_info(&client->dev,
+			"temperature = %d.%02d degC, pressure = %u.%02u hPa\n",
+			temp / 100, abs(temp % 100),
+			phpa / 100, phpa % 100);
 
-	/* The attribute group is created automatically via .dev_groups below
-	 * (see TODO 14 note). If you prefer the manual route, call
-	 * sysfs_create_group(&client->dev.kobj, &bmp280_group) here instead. */
+	/* TODO 14  Exercise 7: expose the attributes (manual route) */
+	ret = sysfs_create_group(&client->dev.kobj, &bmp280_group);
+	if (ret < 0) {
+		dev_err(&client->dev, "failed to create sysfs group: %d\n", ret);
+		return ret;
+	}
 
 	/* TODO 16  Exercise 8: timer_setup() + INIT_WORK() + mod_timer() */
+	INIT_WORK(&data->poll_work, bmp280_poll_work);
+	timer_setup(&data->poll_timer, bmp280_poll_timer, 0);
+	mod_timer(&data->poll_timer, jiffies + HZ);
 
 	return 0;
 }
@@ -324,10 +387,16 @@ static void bmp280_remove(struct i2c_client *client)
 	/* TODO 19  Exercise 8: timer_delete_sync() THEN cancel_work_sync()
 	 * timer_delete_sync() guarantees the callback isn't mid-flight and
 	 * won't re-arm; only then is it safe to drain the queued work. */
-	
-	/* struct bmp280_data *data = i2c_get_clientdata(client); */ /* uncomment me on Exercise 8 */
+	struct bmp280_data *data = i2c_get_clientdata(client);
+
+	timer_delete_sync(&data->poll_timer);
+	cancel_work_sync(&data->poll_work);
+
+	/* TODO 14  Exercise 7: tear down the sysfs group */
+	sysfs_remove_group(&client->dev.kobj, &bmp280_group);
+
 	/* TODO 3  Exercise 3: say goodbye */
-	/* dev_info(&client->dev, "BMP280 driver removed\n"); */
+	dev_info(&client->dev, "BMP280 driver removed\n");
 }
 
 /* TODO 1  Exercise 3: match tables
@@ -335,13 +404,13 @@ static void bmp280_remove(struct i2c_client *client)
  * Keep the trailing { } sentinel on both tables.
  */
 static const struct of_device_id bmp280_of_match[] = {
-	/* { .compatible = "lkss,bmp280" }, */
+	{ .compatible = "lkss,bmp280" },
 	{/* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, bmp280_of_match);
 
 static const struct i2c_device_id bmp280_id[] = {
-	/* { "bmp280", 0 }, */
+	{ "bmp280", 0 },
 	{/* sentinel */ }
 };
 MODULE_DEVICE_TABLE(i2c, bmp280_id);
