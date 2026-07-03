@@ -47,7 +47,7 @@
 #include <stdio.h>
 #include "hal.h"
 
-#define NUM_SCREENS  3
+#define NUM_SCREENS  4
 #define HISTORY      120	/* samples */
 #define SAMPLE_MS    1000
 
@@ -60,6 +60,9 @@ static lv_obj_t *temp_lbl, *press_lbl, *trend_lbl;
 static lv_obj_t *temp_chart, *press_chart;
 static lv_chart_series_t *temp_ser, *press_ser;
 static lv_obj_t *temp_minmax, *press_minmax;
+
+/*screen 3*/
+static lv_obj_t *s3_arc, *s3_pressure;
 
 static const char *titles[NUM_SCREENS] = {
 	"NOW", "TEMPERATURE", "PRESSURE",
@@ -206,6 +209,44 @@ static lv_obj_t *make_chart(lv_obj_t *parent, lv_chart_series_t **ser,
 	return c;
 }
 
+
+//INITIALISING SENSORS...OK
+void display_typing_animation(char* text, int str_length, int msecs) {
+
+	char buff[512] = { 0 };
+	int crt_led = 0;
+	for (int i = 0; i < str_length; i++)
+	{
+		buff[i] = text[i];
+		buff[i+1] = 0;
+		lv_label_set_text_fmt(title_lbl, "%s", buff);
+		if(text[i] == "\n") {
+			switch (crt_led)
+			{
+			case 0:
+				hal_led(HACKPAD_LED_RED, true);
+				crt_led++;
+				break;
+			case 1:
+				hal_led(HACKPAD_LED_BLUE, true);
+				crt_led++;
+				break;
+				break;
+			case 2:
+				hal_led(HACKPAD_LED_GREEN, true);
+				crt_led++;
+				break;
+			default:
+				break;
+			}
+		}
+		msleep(msecs);
+	}
+	hal_led(HACKPAD_LED_GREEN, true);
+	hal_led(HACKPAD_LED_BLUE, true);
+	hal_led(HACKPAD_LED_RED, true);
+}
+
 int main(void)
 {
 	hal_init();
@@ -215,9 +256,13 @@ int main(void)
 	lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
 	title_lbl = lv_label_create(scr);
-	lv_obj_set_style_text_color(title_lbl, lv_color_white(), 0);
+	lv_obj_set_style_text_color(title_lbl, lv_color_hex(0x41cf00), 0);
 	lv_obj_set_style_text_font(title_lbl, &lv_font_montserrat_18, 0);
 	lv_obj_align(title_lbl, LV_ALIGN_TOP_MID, 0, 4);
+
+	char* init_seq = "INITIALISING BOOT SEQUENCE... OK\nLOADING KERNEL... OK\nINITIALISING SENSORS... OK\n STARTING...\n";
+
+	display_typing_animation(init_seq, strlen(init_seq), 10);
 
 	/* --- screen 0: live values --- */
 	screens[0] = make_screen();
@@ -253,6 +298,22 @@ int main(void)
 	lv_obj_set_style_text_color(press_minmax, lv_color_hex(0x808080), 0);
 	lv_obj_align(press_minmax, LV_ALIGN_BOTTOM_MID, 0, -4);
 	lv_label_set_text(press_minmax, "");
+
+	/* --- screen 3: barometer --- */
+	screens[3] = make_screen();
+	s3_arc = lv_arc_create(screens[3]);
+	lv_obj_set_size(s3_arc, 220, 220);
+	lv_obj_center(s3_arc);
+	lv_arc_set_rotation(s3_arc, 270);
+	lv_arc_set_bg_angles(s3_arc, 0, 360);
+	lv_arc_set_range(s3_arc, 0, 1200);
+	lv_obj_set_style_arc_color(s3_arc, lv_color_hex(0x202020),
+				   LV_PART_MAIN);
+	lv_obj_set_style_arc_color(s3_arc, lv_color_hex(0x00FF80),
+				   LV_PART_INDICATOR);
+	s3_pressure = make_label(screens[3], &lv_font_montserrat_32, 0xFFFFFF,
+			     LV_ALIGN_CENTER, 0);
+
 
 	show_screen(0);
 	sample_tick(NULL);
